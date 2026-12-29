@@ -48,10 +48,10 @@ Three data sources, tried in order; `TideData.source` ('shom' | 'openmeteo' | 'm
 1. **SHOM (primary)** — official predictions for the principal port `PERROS-GUIREC_TRESTRAOU`, the same data as maree.shom.fr. Two endpoints per range: `spm/hlt` (PM/BM times, heights, **official coefficients**) and `spm/wl` (water-level curve, 288 points/day = 5-min step, referenced to the chart datum — the same reference as the gate thresholds). Times are requested with `utc=standard`, which returns **French legal time directly** (DST included — verified 2026-06-10 against maree.info and the capitainerie's published program; it is NOT UTC+1, do not add an offset). Parsed as browser-local time, which is correct for the app's French audience.
    - The API rejects calls whose `Referer` isn't `maree.shom.fr` and its WAF blocks non-browser clients (curl/python get 403 — don't conclude the API is down from a failed curl; test in the browser). Browsers can't spoof Referer, hence the **Vite proxy `/api/shom`** in `vite.config.ts` (configured for both `server` and `preview`) which injects the header. The API key in the proxy path is the public one embedded in maree.shom.fr's HTML (`hdmServiceUrl` field); if SHOM rotates it, fetch the new one from there.
    - Cached per-day in localStorage for 7 days (predictions are deterministic); a 5-min in-memory circuit breaker avoids hammering when the proxy is absent (e.g. pure static hosting).
-2. **Open-Meteo Marine (fallback)** — `hourly=sea_level_height_msl` (the old `sea_surface_height` variable no longer exists). Heights are MSL-referenced and the model's phase is early at Perros, so a calibration measured against SHOM (June 2026, stable across coef 49→93) is applied: **+38 min on times, +5.9 m on heights**. PM/BM from parabolic refinement of hourly extrema; ±5 min / ±15 cm accuracy.
+2. **Open-Meteo Marine (fallback)** — `hourly=sea_level_height_msl` (the old `sea_surface_height` variable no longer exists). Since 2026-12-29, use **0 min on times**. The June 2026 adjustment (+38 min) is now wrong at Perros for an unknown reason. Keep **+5.9 m on MSL heights** and the parabolic refinement of hourly extrema. Gate times may differ by 10 minutes or more.
 3. **Mock (last resort)** — one realistic hardcoded day, time-shifted.
 
-Gate windows are computed by `calculateWindowsFromCurve()`: linear interpolation on the 5-min curve for the rising 7.33 m crossing and the rule-dependent closing. Pressure correction is a flat offset applied to events + curve before window computation. Atmospheric pressure comes from Open-Meteo Weather (`hourly=surface_pressure`, `timezone=Europe/Paris`).
+Gate windows are computed by `calculateWindowsFromCurve()`: linear interpolation on the 5-min curve for the rising 7.30 m crossing and the rule-dependent closing. Pressure correction is a flat offset applied to events + curve before window computation. Atmospheric pressure comes from Open-Meteo Weather (`hourly=surface_pressure`, `timezone=Europe/Paris`).
 
 Each `getTideDataForDate(date, …)` computes over [date−1, date+1] so windows spanning midnight and the UTC+1→local conversion are handled, then filters events/windows/curve to the local calendar day.
 
@@ -59,7 +59,7 @@ Each `getTideDataForDate(date, …)` computes over [date−1, date+1] so windows
 
 These are domain rules baked into `calculateWindowsFromCurve()`. Don't change them without checking `info.md`:
 
-- **Open** when rising tide crosses **7.33 m**.
+- **Open** when rising tide crosses **7.30 m**.
 - **Close** depends on the high-water height (PM) and the tidal coefficient:
   - `PM > 7.6 m` and `coef < 70` → close at **7.60 m** on the descent.
   - `PM > 7.6 m` and `coef ≥ 70` → close at **8.00 m** on the descent (or at PM if PM < 8.0 m).

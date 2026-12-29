@@ -1325,7 +1325,7 @@ export default function Home() {
           {tideData.source === 'shom'
             ? 'Source : prédictions officielles SHOM (Perros-Guirec)'
             : tideData.source === 'openmeteo'
-              ? 'Source : estimation Open-Meteo calibrée — SHOM indisponible'
+              ? 'Source : Open-Meteo — SHOM indisponible'
               : 'Source : données de démonstration — aucune API accessible'}
         </p>
       </div>
@@ -1336,7 +1336,7 @@ export default function Home() {
           <AlertTriangle className="w-4 h-4 text-status-warning mt-0.5 flex-shrink-0" />
           <p className="text-[0.875rem] text-text-secondary">
             {tideData.source === 'openmeteo'
-              ? 'Les prédictions officielles SHOM sont indisponibles. Les horaires affichés sont une estimation (précision ±5 min / ±15 cm) — vérifier auprès de la capitainerie avant de sortir.'
+              ? 'Estimation, écart possible de 10 min ou plus. Appelez la capitainerie avant de sortir.'
               : 'Aucune source de données accessible — les horaires affichés sont fictifs. Ne pas utiliser pour naviguer.'}
           </p>
         </div>

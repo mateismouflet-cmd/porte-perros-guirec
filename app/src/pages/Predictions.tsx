@@ -1174,7 +1174,7 @@ export default function Predictions() {
             <AlertTriangle className="w-4 h-4 text-status-warning mt-0.5 flex-shrink-0" />
             <p className="text-[0.875rem] text-text-secondary">
               {source === 'openmeteo'
-                ? 'Prédictions SHOM indisponibles — affichage d’une estimation calibrée (précision ±5 min / ±15 cm). Vérifier auprès de la capitainerie avant de sortir.'
+                ? 'SHOM indisponible. Source : Open-Meteo. Estimation, écart possible de 10 min ou plus. Appelez la capitainerie avant de sortir.'
                 : 'Aucune source de données accessible — affichage de données fictives de démonstration. Ne pas utiliser pour naviguer.'}
             </p>
           </div>

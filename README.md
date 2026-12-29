@@ -12,7 +12,7 @@ sortir et quand il faut rentrer.
 
 ## Fonctionnement
 
-- **Ouverture** : quand la marée montante franchit **7,33 m**.
+- **Ouverture** : quand la marée montante franchit **7,30 m**.
 - **Fermeture**, selon la pleine mer (PM) et le coefficient :
   - PM ≤ 7,60 m → fermeture **à la pleine mer** ;
   - PM > 7,60 m et coef < 70 → fermeture sur la descente à **7,60 m** ;

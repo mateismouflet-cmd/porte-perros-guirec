@@ -26,10 +26,11 @@
 - Résolution : 8km
 - Donne les hauteurs d'eau horaires en mètres **référencées au niveau moyen (MSL)**,
   pas au zéro hydrographique
-- ⚠️ Calibration mesurée contre le SHOM à Perros (juin 2026, stable de coef 49 à 93) :
-  le modèle est **en avance de ~38 min** et décalé de **−5.9 m** par rapport aux
-  hauteurs SHOM. Corriger : heures +38 min, hauteurs +5.9 m. Précision résultante
-  ≈ ±5 min / ±15 cm.
+- Depuis le 29/12/2026, **décalage horaire de 0 min**. Le réglage de juin 2026
+  (+38 min) est devenu faux à Perros, pour une raison inconnue. Sur 66 marées
+  (CRO-341), l’écart absolu moyen passe de 36,8 min à 3,2 min sans décalage.
+  Ces écarts portent sur les marées. Pour la porte, un écart de 10 min ou plus reste possible.
+- Ajouter **5,9 m** aux hauteurs pour estimer le niveau au zéro hydrographique.
 - Limitation : ne fournit pas les coefficients ni les PM/BM
 
 ### API backup : Tide-Data.com
@@ -90,7 +91,7 @@ Si P = 983 hPa → Δh = +0.30m (niveau plus haut)
 ### Paramètres de l'automate
 - **Hauteur d'ouverture** : 7,30 m
 - **Fermeture** : Deux cas possibles :
-  - Si H_PM > 7.6m (resp. 8m) → fermeture à 7.60m (coef < 70) ou 8m (coef > 70) à marée descendante
+  - Si H_PM > 7.6m (resp. 8m) → fermeture à 7.60m (coef < 70) ou 8m (coef ≥ 70) à marée descendante
   - Si H_PM < 7.6m → fermeture à la PM
 
 ### Repères de renverse dans le bassin

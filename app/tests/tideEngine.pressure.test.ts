@@ -142,7 +142,7 @@ test('cache météo : lecture conserve la date ; renouvellement après 30 minute
   assert.deepEqual(unavailable.points, []);
 });
 
-test('le repli marin inclut déjà la pression : aucune double correction ni simulation ajoutée', async () => {
+function setupMarineFallback() {
   const { values } = setup();
   values.clear();
   const weatherFetch = globalThis.fetch;
@@ -161,6 +161,18 @@ test('le repli marin inclut déjà la pression : aucune double correction ni sim
     }
     return weatherFetch(input);
   };
+}
+
+test('SHOM indisponible : la pleine mer Open-Meteo de midi garde son heure', async () => {
+  setupMarineFallback();
+  const data = await getTideDataForDate(target);
+  assert.equal(data.source, 'openmeteo');
+  const high = data.events.find(event => event.type === 'PM' && event.time.getHours() === 12);
+  assert.equal(high?.time.getTime(), target.getTime());
+});
+
+test('le repli marin inclut déjà la pression : aucune double correction ni simulation ajoutée', async () => {
+  setupMarineFallback();
   const auto = await getTideDataForDate(target);
   const off = await getTideDataForDate(target, 0);
   const manual = await getTideDataForDate(target, 0.2);

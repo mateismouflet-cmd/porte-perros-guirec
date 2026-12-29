@@ -9,10 +9,9 @@
  * proxy Vite `/api/shom` (voir vite.config.ts).
  *
  * Repli : Open-Meteo Marine (`sea_level_height_msl`). Ces hauteurs sont
- * référencées au niveau moyen et la phase du modèle est en avance ; on
- * applique une calibration mesurée contre le SHOM (juin 2026) :
- * +38 min sur les heures, +5.9 m sur les hauteurs. Précision ≈ ±5 min/±15 cm,
- * signalée comme dégradée via `TideData.source`.
+ * référencées au niveau moyen. On conserve les heures du modèle et on
+ * ajoute 5,9 m aux hauteurs pour estimer le niveau au zéro hydrographique.
+ * L’interface signale cette estimation via `TideData.source`.
  *
  * Dernier recours : une journée type embarquée (source 'mock').
  */
@@ -103,10 +102,10 @@ export const COEF_THRESHOLD = 70;
 const SHOM_PROXY = '/api/shom';
 const SHOM_HARBOR = 'PERROS-GUIREC_TRESTRAOU';
 
-// Calibration du repli Open-Meteo, mesurée contre le SHOM (stable à ±3 min /
-// ±10 cm sur coefficients 49 → 93) : le modèle est en avance de ~38 min et
-// référencé au niveau moyen (~5.9 m au-dessus du zéro hydrographique).
-const OM_TIME_SHIFT_MIN = 38;
+// Depuis le 29/12/2026, le décalage de juin (+38 min) fausse les horaires.
+// La cause de ce changement reste inconnue (CRO-341).
+const OM_TIME_SHIFT_MIN = 0;
+// Passage du niveau moyen au zéro hydrographique à Perros.
 const OM_HEIGHT_OFFSET = 5.9;
 
 // Unité de hauteur approximative de Perros-Guirec (semi-marnage à coef 100),
@@ -378,7 +377,7 @@ async function getShomRange(date: Date, futureDays = 1): Promise<{
 }
 
 // ============================================================
-// Source de repli : Open-Meteo Marine (calibrée sur le SHOM)
+// Source de repli : Open-Meteo Marine
 // ============================================================
 
 async function getOpenMeteoRange(date: Date, futureDays = 1): Promise<{
@@ -409,7 +408,7 @@ async function getOpenMeteoRange(date: Date, futureDays = 1): Promise<{
     }
   }
 
-  // Calibration : décalage temporel + passage au zéro hydrographique
+  // Heures locales fournies par Open-Meteo et hauteurs au zéro hydrographique
   const hourly: HourlyTideData[] = raw.times.map((t, i) => ({
     time: new Date(new Date(t).getTime() + OM_TIME_SHIFT_MIN * 60 * 1000),
     height: (raw.heights[i] ?? 0) + OM_HEIGHT_OFFSET,
@@ -803,7 +802,7 @@ export async function getTideDataForDate(
   futureDays = 1,
   sharedPressure?: PressureForecast
 ): Promise<TideData> {
-  // 1. Source de données : SHOM → Open-Meteo calibré → mock
+  // 1. Source de données : SHOM → Open-Meteo → mock
   let source: TideSource = 'shom';
   let range = await getShomRange(date, futureDays);
   if (!range) {
