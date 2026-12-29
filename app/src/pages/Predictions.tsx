@@ -32,6 +32,7 @@ import {
 import { fr } from 'date-fns/locale';
 import Layout from '@/components/Layout';
 import PressureNotice from '@/components/PressureNotice';
+import { getSourceWarnings } from '@/lib/sourceWarnings';
 import {
   getTideDataForDates,
   formatDuration,
@@ -77,14 +78,16 @@ const pillVariants = {
 
 interface DayPrediction {
   date: Date;
+  source: TideSource;
   dayName: string;
   dayNameShort: string;
   morningBM: TideEvent | null;
-  pm: TideEvent;
+  pm: TideEvent | null;
   eveningBM: TideEvent | null;
   /** Tous les PM/BM du jour, dans l'ordre chronologique */
   events: TideEvent[];
-  coefficient: number;
+  coefficient: number | null;
+  dayIncomplete: boolean;
   /** Coefficients officiels de chaque marée haute du jour, ex "49 / 52" */
   coefLabel: string;
   openWindows: TideWindow[];
@@ -146,14 +149,10 @@ function toDayPrediction(td: TideData, date: Date): DayPrediction {
   const bms = td.events.filter((e) => e.type === 'BM');
 
   // PM de référence affichée dans le tableau : la plus haute du jour
-  const pm: TideEvent =
+  const pm: TideEvent | null =
     pms.length > 0
       ? pms.reduce((a, b) => (b.height > a.height ? b : a))
-      : {
-          time: new Date(date.getTime() + 12 * 3600 * 1000),
-          type: 'PM',
-          height: td.currentHeight,
-        };
+      : null;
   const morningBM = bms[0] ?? null;
   const eveningBM = bms.length > 1 ? bms[bms.length - 1] : null;
 
@@ -165,7 +164,9 @@ function toDayPrediction(td: TideData, date: Date): DayPrediction {
   const opensMorning = windows.some((w) => w.openTime.getHours() < 12);
   const closesEvening = windows.some((w) => w.closeTime.getHours() >= 17);
   const hasLongWindow = windows.some((w) => w.durationMinutes >= 120);
-  if (totalHours <= 0) {
+  if (td.dayIncomplete) {
+    advice = 'Données incomplètes. Appelez la capitainerie pour confirmer les horaires.';
+  } else if (totalHours <= 0) {
     advice = `Porte fermée toute la journée — pas de sortie possible.`;
   } else if (totalHours <= 1) {
     advice = `⚠️ Ouverture très courte — la porte ne s'ouvrira peut-être pas. Vérifier avec la capitainerie.`;
@@ -191,6 +192,7 @@ function toDayPrediction(td: TideData, date: Date): DayPrediction {
 
   return {
     date,
+    source: td.source,
     dayName: format(date, 'EEEE', { locale: fr }),
     dayNameShort: format(date, 'EEE', { locale: fr }).replace('.', ''),
     morningBM,
@@ -198,7 +200,8 @@ function toDayPrediction(td: TideData, date: Date): DayPrediction {
     eveningBM,
     events: td.events,
     coefficient: td.coefficient,
-    coefLabel: officialCoefs.length > 0 ? officialCoefs.join(' / ') : String(td.coefficient),
+    dayIncomplete: td.dayIncomplete,
+    coefLabel: officialCoefs.length > 0 ? officialCoefs.join(' / ') : String(td.coefficient ?? '—'),
     openWindows: windows,
     totalOpenDuration,
     status,
@@ -207,7 +210,7 @@ function toDayPrediction(td: TideData, date: Date): DayPrediction {
   };
 }
 
-async function load7DaysData(): Promise<{ days: DayPrediction[]; source: TideSource; pressure: Pick<TideData, 'pressureStatus' | 'pressureUpdatedAt'> }> {
+async function load7DaysData(): Promise<{ days: DayPrediction[]; pressure: Pick<TideData, 'pressureStatus' | 'pressureUpdatedAt'> }> {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
 
@@ -217,7 +220,6 @@ async function load7DaysData(): Promise<{ days: DayPrediction[]; source: TideSou
     : statuses.some(s => s === 'partial' || s === 'unavailable') ? 'partial' : 'included';
   return {
     days: tideData.map((td, i) => toDayPrediction(td, addDays(today, i))),
-    source: tideData[0]?.source ?? 'mock',
     pressure: { pressureStatus, pressureUpdatedAt: tideData[0]?.pressureUpdatedAt ?? null },
   };
 }
@@ -303,7 +305,7 @@ function DateSelector({ days, selectedIndex, onSelect, now }: DateSelectorProps)
         {days.map((day, i) => {
           const isToday = isSameDay(day.date, today);
           const isActive = i === selectedIndex;
-          const summaryStatus = getUpcomingSummary(day, now).status;
+          const summaryStatus = day.dayIncomplete ? 'marginal' : getUpcomingSummary(day, now).status;
 
           return (
             <motion.button
@@ -376,7 +378,7 @@ function WeeklySummary({ days, onSelectDay, now }: { days: DayPrediction[]; onSe
         </p>
       </div>
 
-      <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-7 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-4">
         {days.map((day, i) => {
           const summary = getUpcomingSummary(day, now);
 
@@ -400,7 +402,7 @@ function WeeklySummary({ days, onSelectDay, now }: { days: DayPrediction[]; onSe
             initial="hidden"
             animate="visible"
             onClick={() => onSelectDay(i)}
-            className="cursor-pointer bg-bg-secondary rounded-xl border border-[rgba(78,205,196,0.06)] p-4
+            className="min-w-0 cursor-pointer bg-bg-secondary rounded-xl border border-[rgba(78,205,196,0.06)] p-4
               hover:-translate-y-1 hover:border-[rgba(78,205,196,0.15)] hover:shadow-[0_8px_24px_rgba(0,0,0,0.25)]
               transition-all duration-250"
           >
@@ -409,7 +411,9 @@ function WeeklySummary({ days, onSelectDay, now }: { days: DayPrediction[]; onSe
               <span className="font-outfit font-semibold text-[1rem] text-text-primary capitalize">
                 {day.dayNameShort} {format(day.date, 'd', { locale: fr })}
               </span>
-              {summary.status === 'open' ? (
+              {day.dayIncomplete ? (
+                <AlertTriangle className="w-4 h-4 text-status-warning" />
+              ) : summary.status === 'open' ? (
                 <CheckCircle className="w-4 h-4 text-status-open" />
               ) : summary.status === 'marginal' ? (
                 <AlertTriangle className="w-4 h-4 text-status-warning" />
@@ -423,7 +427,8 @@ function WeeklySummary({ days, onSelectDay, now }: { days: DayPrediction[]; onSe
               <p className="text-[0.9375rem] text-text-secondary">
                 {summary.windows.length > 0
                   ? `${summary.windows.length} ouverture${summary.windows.length > 1 ? 's' : ''}`
-                  : 'Fermé'}
+                  : day.dayIncomplete ? null : 'Fermé'}
+                {day.dayIncomplete && <span className="block text-status-warning">Données incomplètes</span>}
               </p>
               {summary.totalOpenDuration > 0 && (
                 <>
@@ -432,12 +437,16 @@ function WeeklySummary({ days, onSelectDay, now }: { days: DayPrediction[]; onSe
                   </p>
                   <div className="space-y-0.5">
                     {summary.windows.map((window, windowIndex) => (
-                      <p key={windowIndex} className="whitespace-nowrap text-[0.8125rem] text-text-secondary">
-                        {fmtTime(window.openTime)}
-                        <DayOffsetBadge date={window.openTime} referenceDate={day.date} />
-                        {' – '}
-                        {fmtTime(window.closeTime)}
-                        <DayOffsetBadge date={window.closeTime} referenceDate={day.date} />
+                      <p key={windowIndex} className="flex flex-wrap items-baseline gap-x-1 text-[0.8125rem] text-text-secondary">
+                        <span className="whitespace-nowrap">
+                          {fmtTime(window.openTime)}
+                          <DayOffsetBadge date={window.openTime} referenceDate={day.date} />
+                        </span>
+                        <span aria-hidden="true">–</span>
+                        <span className="whitespace-nowrap">
+                          {fmtTime(window.closeTime)}
+                          <DayOffsetBadge date={window.closeTime} referenceDate={day.date} />
+                        </span>
                       </p>
                     ))}
                   </div>
@@ -447,7 +456,7 @@ function WeeklySummary({ days, onSelectDay, now }: { days: DayPrediction[]; onSe
 
             {/* Coefficient badge */}
             <div className={`inline-block text-[0.8125rem] px-2 py-0.5 rounded-md ${
-              day.coefficient > 70
+              day.coefficient !== null && day.coefficient > 70
                 ? 'bg-sun-gold/10 text-sun-gold'
                 : 'bg-accent-ocean/10 text-accent-ocean'
             }`}>
@@ -464,7 +473,7 @@ function WeeklySummary({ days, onSelectDay, now }: { days: DayPrediction[]; onSe
                   transition={{ delay: 0.3, duration: 0.6, ease: easeSmooth }}
                 />
               )}
-              {summary.totalOpenDuration === 0 && (
+              {!day.dayIncomplete && summary.totalOpenDuration === 0 && (
                 <div className="h-full w-full bg-status-closed/30" />
               )}
             </div>
@@ -510,11 +519,17 @@ function PredictionsTable({
           cmp = (a.morningBM?.height ?? 0) - (b.morningBM?.height ?? 0);
           break;
         case 'coef':
-          cmp = a.coefficient - b.coefficient;
+          cmp = (a.coefficient ?? -1) - (b.coefficient ?? -1);
           break;
-        case 'pm':
-          cmp = a.pm.height - b.pm.height;
+        case 'pm': {
+          const hA = a.pm?.height ?? null;
+          const hB = b.pm?.height ?? null;
+          if (hA === null && hB === null) cmp = 0;
+          else if (hA === null) cmp = -1;
+          else if (hB === null) cmp = 1;
+          else cmp = hA - hB;
           break;
+        }
         case 'duration':
           cmp = a.totalOpenDuration - b.totalOpenDuration;
           break;
@@ -616,16 +631,22 @@ function PredictionsTable({
                     )}
                   </td>
                   <td className="px-4 py-3.5">
-                    <span className={`font-mono text-[0.9375rem] font-medium ${day.coefficient > 70 ? 'text-sun-gold' : 'text-accent-ocean'}`}>
+                    <span className={`font-mono text-[0.9375rem] font-medium ${day.coefficient !== null && day.coefficient > 70 ? 'text-sun-gold' : 'text-accent-ocean'}`}>
                       {day.coefLabel}
                     </span>
                     <span className="text-[0.8125rem] text-text-muted block">
-                      {day.coefficient > 70 ? 'Vive-eau' : 'Morte-eau'}
+                      {day.coefficient !== null && (day.coefficient > 70 ? 'Vive-eau' : 'Morte-eau')}
                     </span>
                   </td>
                   <td className="px-4 py-3.5">
-                    <span className="font-mono text-[0.875rem] text-text-primary">{fmtTime(day.pm.time)}</span>
-                    <span className="font-mono text-[0.875rem] text-text-accent ml-2">{day.pm.height.toFixed(1)} m</span>
+                    {day.pm ? (
+                      <>
+                        <span className="font-mono text-[0.875rem] text-text-primary">{fmtTime(day.pm.time)}</span>
+                        <span className="font-mono text-[0.875rem] text-text-accent ml-2">{day.pm.height.toFixed(1)} m</span>
+                      </>
+                    ) : (
+                      <span className="text-text-muted">—</span>
+                    )}
                   </td>
                   <td className="px-4 py-3.5">
                     {day.eveningBM ? (
@@ -673,7 +694,9 @@ function PredictionsTable({
                     )}
                   </td>
                   <td className="px-4 py-3.5">
-                    {displayedStatus === 'open' ? (
+                    {day.dayIncomplete ? (
+                      <span className="text-sm text-status-warning">Données incomplètes</span>
+                    ) : displayedStatus === 'open' ? (
                       <span className="inline-flex items-center gap-1.5 text-[0.8125rem] bg-status-open/12 text-status-open border border-status-open/25 px-2.5 py-1 rounded-full">
                         <CheckCircle className="w-3 h-3" />
                         Ouvert
@@ -721,7 +744,9 @@ function PredictionsTable({
                     {day.dayName} {fmtShortDate(day.date)}
                   </span>
                 </div>
-                {displayedStatus === 'open' ? (
+                {day.dayIncomplete ? (
+                  <span className="text-sm text-status-warning">Données incomplètes</span>
+                ) : displayedStatus === 'open' ? (
                   <CheckCircle className="w-5 h-5 text-status-open" />
                 ) : displayedStatus === 'marginal' ? (
                   <AlertTriangle className="w-5 h-5 text-status-warning" />
@@ -739,8 +764,8 @@ function PredictionsTable({
                 </div>
                 <div>
                   <p className="text-text-muted text-xs">PM</p>
-                  <p className="font-mono text-text-primary">{fmtTime(day.pm.time)}</p>
-                  <p className="font-mono text-text-accent text-xs">{day.pm.height.toFixed(1)} m</p>
+                  <p className="font-mono text-text-primary">{day.pm ? fmtTime(day.pm.time) : '—'}</p>
+                  {day.pm && <p className="font-mono text-text-accent text-xs">{day.pm.height.toFixed(1)} m</p>}
                 </div>
                 <div>
                   <p className="text-text-muted text-xs">BM Soir</p>
@@ -774,9 +799,9 @@ function PredictionsTable({
               {/* Coefficient */}
               <div className="mt-2">
                 <span className={`inline-block text-xs px-2 py-0.5 rounded-md ${
-                  day.coefficient > 70 ? 'bg-sun-gold/10 text-sun-gold' : 'bg-accent-ocean/10 text-accent-ocean'
+                  day.coefficient !== null && day.coefficient > 70 ? 'bg-sun-gold/10 text-sun-gold' : 'bg-accent-ocean/10 text-accent-ocean'
                 }`}>
-                  Coefficient {day.coefLabel} — {day.coefficient > 70 ? 'Vive-eau' : 'Morte-eau'}
+                  Coefficient {day.coefLabel}{day.coefficient !== null && (day.coefficient > 70 ? ' — Vive-eau' : ' — Morte-eau')}
                 </span>
               </div>
             </motion.div>
@@ -816,8 +841,8 @@ function DayDetailView({ day, dayIndex }: { day: DayPrediction; dayIndex: number
         ? day.openWindows
             .map((w) => `Porte ouverte: ${fmtTimeWithDayOffset(w.openTime, day.date)} - ${fmtTimeWithDayOffset(w.closeTime, day.date)} (${formatDuration(w.durationMinutes)})`)
             .join('\n')
-        : 'Porte fermée';
-    const text = `${fmtDate(day.date)}\n${tideLines}\nCoefficient: ${day.coefLabel}\n${windowLines}`;
+        : day.dayIncomplete ? '' : 'Porte fermée';
+    const text = `${fmtDate(day.date)}\n${tideLines}\nCoefficient: ${day.coefLabel}\n${windowLines}${day.dayIncomplete ? '\nDonnées incomplètes' : ''}`;
     navigator.clipboard.writeText(text).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
@@ -864,7 +889,7 @@ function DayDetailView({ day, dayIndex }: { day: DayPrediction; dayIndex: number
       const pm = day.events.find(
         (e) => e.type === 'PM' && e.time.getTime() >= w.openTime.getTime()
       );
-      const closeRule = pm && pm.height > 7.6
+      const closeRule = day.coefficient === null ? '—' : pm && pm.height > 7.6
         ? day.coefficient >= 70
           ? (pm.height > 8.0 ? 'Descente sous 8.00 m' : 'À la pleine mer (PM < 8 m)')
           : 'Descente sous 7.60 m'
@@ -899,11 +924,11 @@ function DayDetailView({ day, dayIndex }: { day: DayPrediction; dayIndex: number
             Détails du {fmtDate(day.date)}
           </h2>
           <span className={`inline-block mt-2 text-[0.8125rem] px-3 py-1 rounded-full ${
-            day.coefficient > 70
+            day.coefficient !== null && day.coefficient > 70
               ? 'bg-sun-gold/10 text-sun-gold'
               : 'bg-accent-ocean/10 text-accent-ocean'
           }`}>
-            Coefficient {day.coefLabel} — {day.coefficient > 70 ? 'Vive-eau' : 'Morte-eau'}
+            Coefficient {day.coefLabel}{day.coefficient !== null && (day.coefficient > 70 ? ' — Vive-eau' : ' — Morte-eau')}
           </span>
         </div>
         <button
@@ -914,6 +939,8 @@ function DayDetailView({ day, dayIndex }: { day: DayPrediction; dayIndex: number
           {copied ? 'Copié !' : 'Copier'}
         </button>
       </div>
+
+      {day.dayIncomplete && <p className="mb-4 text-status-warning">Données incomplètes</p>}
 
       {/* Mini Graphique */}
       <div className="mb-6 h-[240px]">
@@ -1011,7 +1038,7 @@ function DayDetailView({ day, dayIndex }: { day: DayPrediction; dayIndex: number
           <div className="relative bg-bg-tertiary rounded-xl p-5">
             <Anchor className="absolute top-4 right-4 w-6 h-6 text-accent-teal opacity-40" />
             <p className="text-[0.9375rem] text-text-secondary leading-relaxed pr-8">
-              {safetyMargin !== 0 && adjustedDuration <= 0 ? (
+              {!day.dayIncomplete && safetyMargin !== 0 && adjustedDuration <= 0 ? (
                 `Avec une marge de ${safetyMargin} min, la porte serait fermée toute la journée.`
               ) : (
                 <>
@@ -1051,7 +1078,7 @@ function DayDetailView({ day, dayIndex }: { day: DayPrediction; dayIndex: number
                 </span>
               </div>
             )}
-            {adjustedDuration <= 0 && day.totalOpenDuration > 0 && (
+            {!day.dayIncomplete && adjustedDuration <= 0 && day.totalOpenDuration > 0 && (
               <div className="mt-4 flex items-center gap-2">
                 <Lock className="w-4 h-4 text-status-closed" />
                 <span className="font-mono text-[0.875rem] text-status-closed">
@@ -1099,7 +1126,6 @@ export default function Predictions() {
   const [sortColumn, setSortColumn] = useState<SortColumn>('day');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   const [days, setDays] = useState<DayPrediction[] | null>(null);
-  const [source, setSource] = useState<TideSource>('shom');
   const [pressure, setPressure] = useState<Pick<TideData, 'pressureStatus' | 'pressureUpdatedAt'> | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [now, setNow] = useState(() => new Date());
@@ -1119,7 +1145,6 @@ export default function Predictions() {
       .then((result) => {
         if (cancelled) return;
         setDays(result.days);
-        setSource(result.source);
         setPressure(result.pressure);
         setLastUpdated(new Date());
       })
@@ -1163,20 +1188,19 @@ export default function Predictions() {
   }
 
   const selectedDay = days[selectedDayIndex];
+  const sourceWarnings = getSourceWarnings(days);
 
   return (
     <Layout lastUpdated={lastUpdated}>
       <div className="space-y-8">
         {pressure && <PressureNotice data={pressure} />}
         {/* Avertissement si les données SHOM ne sont pas disponibles */}
-        {source !== 'shom' && (
-          <div className="flex items-start gap-2.5 bg-status-warning/10 border border-status-warning/25 rounded-xl px-4 py-3">
+        {sourceWarnings.length > 0 && (
+          <div role="alert" className="flex items-start gap-2.5 bg-status-warning/10 border border-status-warning/25 rounded-xl px-4 py-3">
             <AlertTriangle className="w-4 h-4 text-status-warning mt-0.5 flex-shrink-0" />
-            <p className="text-[0.875rem] text-text-secondary">
-              {source === 'openmeteo'
-                ? 'SHOM indisponible. Source : Open-Meteo. Estimation, écart possible de 10 min ou plus. Appelez la capitainerie avant de sortir.'
-                : 'Aucune source de données accessible — affichage de données fictives de démonstration. Ne pas utiliser pour naviguer.'}
-            </p>
+            <div className="space-y-1 text-[0.875rem] text-text-secondary">
+              {sourceWarnings.map(message => <p key={message}>{message}</p>)}
+            </div>
           </div>
         )}
 

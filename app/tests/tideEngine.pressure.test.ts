@@ -150,14 +150,18 @@ function setupMarineFallback() {
     const url = String(input);
     if (url.startsWith('/api/shom')) return new Response('', { status: 503 });
     if (url.includes('marine-api.open-meteo.com')) {
+      const parsed = new URL(url);
+      assert.equal(parsed.searchParams.get('timeformat'), 'unixtime');
       const time = [], sea_level_height_msl = [];
       for (let hour = 0; hour < 72; hour++) {
         const date = new Date(2026, 8, 4, hour);
-        const key = `${date.getFullYear()}-09-${String(date.getDate()).padStart(2, '0')}T${String(date.getHours()).padStart(2, '0')}:00`;
-        time.push(key);
+        time.push(Math.floor(date.getTime() / 1000));
         sea_level_height_msl.push(2 * Math.cos(hour * Math.PI / 6));
       }
-      return Response.json({ hourly: { time, sea_level_height_msl } });
+      return Response.json({
+        hourly_units: { time: 'unixtime', sea_level_height_msl: 'm' },
+        hourly: { time, sea_level_height_msl },
+      });
     }
     return weatherFetch(input);
   };

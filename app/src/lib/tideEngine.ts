@@ -70,8 +70,11 @@ export interface TideData {
   /** Renverses calculées qui tombent pendant le jour local demandé. */
   reversals: TideReversal[];
   windows: TideWindow[];
-  coefficient: number;
-  currentHeight: number;
+  coefficient: number | null;
+  dayIncomplete: boolean;
+  stateUncertain: boolean;
+  nextWindowUncertain: boolean;
+  currentHeight: number | null;
   isOpen: boolean;
   nextEvent: { type: 'open' | 'close'; time: Date } | null;
   /** Prochaine plage complète à venir dans l'horizon de données chargé */
@@ -173,21 +176,20 @@ export function calculateTideReversals(
   for (const event of events) {
     if (event.type !== 'PM') continue;
 
-    const endEbb = new Date(event.time);
-    endEbb.setMinutes(endEbb.getMinutes() - 5 * 60);
-    const endFlood = new Date(event.time);
-    endFlood.setMinutes(endFlood.getMinutes() + 90);
+    const pmTimeMs = event.time.getTime();
+    const endEbb = new Date(pmTimeMs - 5 * 3600 * 1000);
+    const endFlood = new Date(pmTimeMs + 90 * 60 * 1000);
 
     reversals.push(
       {
         time: endEbb,
         type: 'fin_jusant',
-        referencePmTime: new Date(event.time),
+        referencePmTime: new Date(pmTimeMs),
       },
       {
         time: endFlood,
         type: 'fin_flot',
-        referencePmTime: new Date(event.time),
+        referencePmTime: new Date(pmTimeMs),
       }
     );
   }
@@ -380,67 +382,88 @@ async function getShomRange(date: Date, futureDays = 1): Promise<{
 // Source de repli : Open-Meteo Marine
 // ============================================================
 
+interface OpenMeteoRangeRaw {
+  times: number[];
+  heights: (number | null)[];
+}
+
+function isValidOpenMeteoRangeRaw(value: unknown): value is OpenMeteoRangeRaw {
+  if (!value || typeof value !== 'object') return false;
+  const { times, heights } = value as { times?: unknown; heights?: unknown };
+  return (
+    Array.isArray(times) &&
+    Array.isArray(heights) &&
+    times.length > 0 &&
+    times.length === heights.length &&
+    times.every((t: unknown) => typeof t === 'number' && Number.isFinite(t)) &&
+    heights.every((h: unknown) => h === null || (typeof h === 'number' && Number.isFinite(h)))
+  );
+}
+
 async function getOpenMeteoRange(date: Date, futureDays = 1): Promise<{
   events: TideEvent[];
   curve: HourlyTideData[];
 } | null> {
   const startKey = formatDateKey(addDays(date, -1));
   const endKey = formatDateKey(addDays(date, futureDays));
-  const cacheKey = `om-range-v3-${startKey}-${endKey}`;
+  const cacheKey = `om-range-v4-${startKey}-${endKey}`;
+  const legacyCacheKey = `om-range-v3-${startKey}-${endKey}`;
 
-  let raw = getCached<{ times: string[]; heights: number[] }>(cacheKey, 30);
+  const cached = getCached<unknown>(cacheKey, 30);
+  let raw: OpenMeteoRangeRaw | null = isValidOpenMeteoRangeRaw(cached) ? cached : null;
+  if (cached !== null && raw === null) {
+    try {
+      localStorage.removeItem(cacheKey);
+    } catch {
+      // Ignorer les erreurs de localStorage
+    }
+  }
   if (!raw) {
+    try {
+      localStorage.removeItem(legacyCacheKey);
+    } catch {
+      // Ignorer les erreurs de localStorage
+    }
     try {
       const url =
         `https://marine-api.open-meteo.com/v1/marine?latitude=48.8167&longitude=-3.45` +
-        `&hourly=sea_level_height_msl&timezone=Europe%2FParis` +
+        `&hourly=sea_level_height_msl&timezone=Europe%2FParis&timeformat=unixtime` +
         `&start_date=${startKey}&end_date=${endKey}`;
       const response = await fetch(url);
       if (!response.ok) throw new Error('API marine indisponible');
       const json = await response.json();
-      const times: string[] = json.hourly?.time ?? [];
-      const heights: number[] = json.hourly?.sea_level_height_msl ?? [];
-      if (times.length === 0 || heights.length === 0) throw new Error('vide');
-      raw = { times, heights };
+      if (json.hourly_units?.time && json.hourly_units.time !== 'unixtime') {
+        throw new Error('Format horaire Open-Meteo inattendu');
+      }
+      const candidate = {
+        times: json.hourly?.time,
+        heights: json.hourly?.sea_level_height_msl,
+      };
+      if (!isValidOpenMeteoRangeRaw(candidate)) throw new Error('vide');
+      raw = candidate;
       setCache(cacheKey, raw);
     } catch {
       return null;
     }
   }
 
-  // Heures locales fournies par Open-Meteo et hauteurs au zéro hydrographique
-  const hourly: HourlyTideData[] = raw.times.map((t, i) => ({
-    time: new Date(new Date(t).getTime() + OM_TIME_SHIFT_MIN * 60 * 1000),
-    height: (raw.heights[i] ?? 0) + OM_HEIGHT_OFFSET,
-  }));
+  // Instants exacts (secondes Unix UTC) fournis par Open-Meteo et hauteurs au zéro hydrographique.
+  // Une heure sans hauteur reste absente (null) au lieu d'être remplacée par 0 m.
+  const hourly: ExtremaPoint[] = raw.times.map((t, i) => {
+    const rawHeight = raw.heights[i];
+    return {
+      time: new Date(t * 1000 + OM_TIME_SHIFT_MIN * 60 * 1000),
+      height: isValidHeight(rawHeight) ? rawHeight + OM_HEIGHT_OFFSET : null,
+    };
+  });
 
-  // PM/BM par extrema locaux affinés par interpolation parabolique
-  const events: TideEvent[] = [];
-  for (let i = 1; i < hourly.length - 1; i++) {
-    const a = hourly[i - 1].height;
-    const b = hourly[i].height;
-    const c = hourly[i + 1].height;
-    const isMax = b > a && b > c;
-    const isMin = b < a && b < c;
-    if (!isMax && !isMin) continue;
-    const denom = a - 2 * b + c;
-    const offset = denom !== 0 ? (0.5 * (a - c)) / denom : 0;
-    events.push({
-      time: new Date(hourly[i].time.getTime() + offset * 3600 * 1000),
-      type: isMax ? 'PM' : 'BM',
-      height: b - 0.25 * (a - c) * offset,
-    });
-  }
+  // PM/BM par extrema locaux (paliers reconnus une seule fois au milieu,
+  // extrema isolés affinés par interpolation parabolique)
+  const events = extractExtrema(hourly, true);
   if (events.length < 2) return null;
 
-  // Courbe au pas de 5 min par interpolation sinusoïdale entre extrema
-  const curve: HourlyTideData[] = [];
-  const start = events[0].time.getTime();
-  const end = events[events.length - 1].time.getTime();
-  for (let t = start; t <= end; t += 5 * 60 * 1000) {
-    const time = new Date(t);
-    curve.push({ time, height: getInterpolatedHeight(events, time) });
-  }
+  // Courbe au pas de 5 min par interpolation sinusoïdale sur les demi-cycles complets
+  const curve = buildCurveFromEvents(events);
   return { events, curve };
 }
 
@@ -454,15 +477,7 @@ function getMockRange(date: Date, futureDays = 1): { events: TideEvent[]; curve:
     hourly.push(...generateMockDataForDate(addDays(date, dayOffset)));
   }
   const events = detectPMBM(hourly);
-  const curve: HourlyTideData[] = [];
-  if (events.length >= 2) {
-    const start = events[0].time.getTime();
-    const end = events[events.length - 1].time.getTime();
-    for (let t = start; t <= end; t += 5 * 60 * 1000) {
-      const time = new Date(t);
-      curve.push({ time, height: getInterpolatedHeight(events, time) });
-    }
-  }
+  const curve = buildCurveFromEvents(events);
   return { events, curve };
 }
 
@@ -539,18 +554,81 @@ function pressureCoverage(curve: HourlyTideData[], events: TideEvent[], forecast
 // Détection PM/BM (utilisée par le repli et les données mock)
 // ============================================================
 
-export function detectPMBM(heights: HourlyTideData[]): TideEvent[] {
+interface ExtremaPoint {
+  time: Date;
+  height: number | null;
+}
+
+function isValidHeight(height: number | null | undefined): height is number {
+  return typeof height === 'number' && Number.isFinite(height);
+}
+
+/**
+ * Détecte les pleines et basses mers sur une série ordonnée de hauteurs.
+ * Un palier de deux valeurs consécutives égales (ou plus) n'est compté qu'une
+ * seule fois, placé au milieu du palier, et uniquement s'il s'agit d'un vrai
+ * sommet ou creux (un palier en cours de montée ou de descente est ignoré).
+ * Les heures sans hauteur (null ou non finies) sont ignorées et aucun extremum
+ * qui touche un trou n'est retenu.
+ */
+function extractExtrema(
+  points: ReadonlyArray<ExtremaPoint>,
+  parabolicRefinement: boolean
+): TideEvent[] {
   const events: TideEvent[] = [];
-  for (let i = 1; i < heights.length - 1; i++) {
-    const prev = heights[i - 1].height;
-    const curr = heights[i].height;
-    const next = heights[i + 1].height;
-    if (curr > prev && curr > next) {
-      events.push({ time: heights[i].time, type: 'PM', height: curr });
-    } else if (curr < prev && curr < next) {
-      events.push({ time: heights[i].time, type: 'BM', height: curr });
+  let start = 0;
+
+  while (start < points.length) {
+    const level = points[start].height;
+    if (!isValidHeight(level)) {
+      start++;
+      continue;
     }
+
+    let end = start;
+    while (end + 1 < points.length && points[end + 1].height === level) {
+      end++;
+    }
+
+    if (start > 0 && end < points.length - 1) {
+      const before = points[start - 1].height;
+      const after = points[end + 1].height;
+      if (isValidHeight(before) && isValidHeight(after)) {
+        const isMax = level > before && level > after;
+        const isMin = level < before && level < after;
+
+        if (isMax || isMin) {
+          const type: 'PM' | 'BM' = isMax ? 'PM' : 'BM';
+          if (parabolicRefinement && start === end) {
+            const denom = before - 2 * level + after;
+            const offset = denom !== 0 ? (0.5 * (before - after)) / denom : 0;
+            events.push({
+              time: new Date(points[start].time.getTime() + offset * 3600 * 1000),
+              type,
+              height: level - 0.25 * (before - after) * offset,
+            });
+          } else {
+            const midMs = (points[start].time.getTime() + points[end].time.getTime()) / 2;
+            events.push({
+              time: new Date(midMs),
+              type,
+              height: level,
+            });
+          }
+        }
+      }
+    }
+
+    start = end + 1;
   }
+
+  return events;
+}
+
+export function detectPMBM(
+  heights: ReadonlyArray<{ time: Date; height: number | null }>
+): TideEvent[] {
+  const events = extractExtrema(heights, false);
   events.sort((a, b) => a.time.getTime() - b.time.getTime());
   return events;
 }
@@ -598,36 +676,102 @@ function interpolateHeightDesc(
   return pm.height - (M / 2) * (1 - Math.cos((Math.PI * clampedT) / T));
 }
 
-export function getInterpolatedHeight(
-  events: TideEvent[],
-  targetTime: Date
-): number {
-  if (events.length < 2) return 0;
+interface TimeGap {
+  start: number;
+  end: number;
+}
+
+/** Durée maximale d'un demi-cycle normal (BM <-> PM) ; au-delà, au moins une marée manque. */
+const MAX_HALF_CYCLE_MS = 9 * 3600 * 1000;
+
+function isUncoveredEventSpan(start: TideEvent, end: TideEvent): boolean {
+  return (
+    start.type === end.type ||
+    end.time.getTime() - start.time.getTime() > MAX_HALF_CYCLE_MS
+  );
+}
+
+/**
+ * Intervalles entre deux extrema consécutifs qui ne forment pas un demi-cycle
+ * valide (même type PM -> PM / BM -> BM, ou écart > 9 h signalant au moins
+ * deux marées manquantes), où aucune hauteur intermédiaire ne doit être inventée.
+ */
+function getUncoveredEventGaps(events: readonly TideEvent[]): TimeGap[] {
+  const gaps: TimeGap[] = [];
   for (let i = 0; i < events.length - 1; i++) {
-    const start = events[i];
-    const end = events[i + 1];
-    if (
-      targetTime.getTime() >= start.time.getTime() &&
-      targetTime.getTime() <= end.time.getTime()
-    ) {
-      if (start.type === 'BM' && end.type === 'PM') {
-        return interpolateHeight(start, end, targetTime);
-      } else if (start.type === 'PM' && end.type === 'BM') {
-        return interpolateHeightDesc(start, end, targetTime);
+    if (isUncoveredEventSpan(events[i], events[i + 1])) {
+      const start = events[i].time.getTime();
+      const end = events[i + 1].time.getTime();
+      if (end > start) {
+        gaps.push({ start, end });
       }
     }
   }
-  if (targetTime.getTime() < events[0].time.getTime()) {
-    return events[0].height;
+  return gaps;
+}
+
+function spansUncoveredGap(
+  gaps: readonly TimeGap[],
+  startMs: number,
+  endMs: number
+): boolean {
+  return gaps.some((gap) => startMs < gap.end && endMs > gap.start);
+}
+
+function buildCurveFromEvents(events: TideEvent[]): HourlyTideData[] {
+  if (events.length < 2) return [];
+  const curve: HourlyTideData[] = [];
+  const start = events[0].time.getTime();
+  const end = events[events.length - 1].time.getTime();
+  for (let t = start; t <= end; t += 5 * 60 * 1000) {
+    const time = new Date(t);
+    const height = getInterpolatedHeight(events, time);
+    if (height !== null) {
+      curve.push({ time, height });
+    }
   }
-  return events[events.length - 1].height;
+  return curve;
+}
+
+export function getInterpolatedHeight(
+  events: TideEvent[],
+  targetTime: Date
+): number | null {
+  if (events.length < 2) return null;
+  const targetMs = targetTime.getTime();
+  for (let i = 0; i < events.length - 1; i++) {
+    const start = events[i];
+    const end = events[i + 1];
+    const startMs = start.time.getTime();
+    const endMs = end.time.getTime();
+    if (targetMs >= startMs && targetMs <= endMs) {
+      if (isUncoveredEventSpan(start, end)) {
+        // Cycle incomplet (même type ou écart > 9 h) : bornes connues, intervalle non couvert.
+        if (targetMs === startMs) return start.height;
+        if (targetMs === endMs) return end.height;
+        return null;
+      }
+      if (start.type === 'BM' && end.type === 'PM') {
+        return interpolateHeight(start, end, targetTime);
+      }
+      if (start.type === 'PM' && end.type === 'BM') {
+        return interpolateHeightDesc(start, end, targetTime);
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 // ============================================================
 // Interpolation linéaire sur la courbe (précis avec le pas de 5 min SHOM)
 // ============================================================
 
-function getCurveHeight(curve: HourlyTideData[], targetTime: Date): number | null {
+export function getCurveHeight(
+  curve: HourlyTideData[],
+  targetTime: Date,
+  events: readonly TideEvent[] = []
+): number | null {
   const t = targetTime.getTime();
   if (curve.length < 2) return null;
   if (t < curve[0].time.getTime() || t > curve[curve.length - 1].time.getTime()) {
@@ -643,6 +787,12 @@ function getCurveHeight(curve: HourlyTideData[], targetTime: Date): number | nul
   }
   const a = curve[lo];
   const b = curve[hi];
+  if (t === a.time.getTime()) return a.height;
+  if (t === b.time.getTime()) return b.height;
+  const gaps = getUncoveredEventGaps(events);
+  if (spansUncoveredGap(gaps, a.time.getTime(), b.time.getTime())) {
+    return null;
+  }
   const span = b.time.getTime() - a.time.getTime();
   if (span <= 0) return a.height;
   const frac = (t - a.time.getTime()) / span;
@@ -662,19 +812,32 @@ function crossingTime(
   );
 }
 
-/** Premier croisement descendant de `target` après `from` */
+/** Premier croisement descendant de `target` après `from`, sans traverser un trou. */
 function findDescendingCrossing(
   curve: HourlyTideData[],
   from: Date,
-  target: number
+  target: number,
+  gaps: readonly TimeGap[] = []
 ): Date | null {
+  const fromMs = from.getTime();
+  let seenAfterFrom = false;
   for (let i = 1; i < curve.length; i++) {
-    if (curve[i].time.getTime() <= from.getTime()) continue;
     const a = curve[i - 1];
     const b = curve[i];
+    if (b.time.getTime() <= fromMs) continue;
+    if (spansUncoveredGap(gaps, Math.max(fromMs, a.time.getTime()), b.time.getTime())) {
+      return null;
+    }
     if (a.height >= target && b.height < target) {
       return crossingTime(a, b, target);
     }
+    // Si une PM dépasse le seuil de moins d'un millimètre, la courbe au pas
+    // de 5 min peut rester sous `target` de part et d'autre de la PM : sans
+    // trou et tant que la courbe continue après `from`, on ferme à `from`.
+    if (!seenAfterFrom && a.height < target && b.height < target) {
+      return from;
+    }
+    seenAfterFrom = true;
   }
   return null;
 }
@@ -723,27 +886,37 @@ function calculateWindowsFromCurve(
   events: TideEvent[]
 ): TideWindow[] {
   const windows: TideWindow[] = [];
+  const gaps = getUncoveredEventGaps(events);
   let lastClose = -Infinity;
 
   for (let i = 1; i < curve.length; i++) {
     const a = curve[i - 1];
     const b = curve[i];
+    if (spansUncoveredGap(gaps, a.time.getTime(), b.time.getTime())) continue;
     if (!(a.height < GATE_OPEN_HEIGHT && b.height >= GATE_OPEN_HEIGHT)) continue;
 
     const openTime = crossingTime(a, b, GATE_OPEN_HEIGHT);
     if (openTime.getTime() <= lastClose) continue;
 
-    // PM du cycle = premier événement PM après l'ouverture
+    // PM du cycle = premier événement PM après l'ouverture, dans le même tronçon couvert
     const pm = events.find(
       (e) => e.type === 'PM' && e.time.getTime() >= openTime.getTime()
     );
     if (!pm) continue; // bord de l'intervalle de données : cycle incomplet
+    if (spansUncoveredGap(gaps, openTime.getTime(), pm.time.getTime())) continue;
 
     // Coefficient du cycle : officiel SHOM si présent, sinon approximation
     let coef = pm.coefficient;
     if (coef === undefined) {
       const bmAround = events.find(
-        (e) => e.type === 'BM' && Math.abs(e.time.getTime() - pm.time.getTime()) < 9 * 3600 * 1000
+        (e) =>
+          e.type === 'BM' &&
+          Math.abs(e.time.getTime() - pm.time.getTime()) < MAX_HALF_CYCLE_MS &&
+          !spansUncoveredGap(
+            gaps,
+            Math.min(e.time.getTime(), pm.time.getTime()),
+            Math.max(e.time.getTime(), pm.time.getTime())
+          )
       );
       coef = bmAround
         ? Math.round(calculateCoefficient(pm.height, bmAround.height))
@@ -754,13 +927,13 @@ function calculateWindowsFromCurve(
     if (pm.height <= GATE_CLOSE_LOW) {
       closeTime = pm.time;
     } else if (coef < COEF_THRESHOLD) {
-      closeTime = findDescendingCrossing(curve, pm.time, GATE_CLOSE_LOW);
+      closeTime = findDescendingCrossing(curve, pm.time, GATE_CLOSE_LOW, gaps);
     } else if (pm.height > GATE_CLOSE_HIGH) {
-      closeTime = findDescendingCrossing(curve, pm.time, GATE_CLOSE_HIGH);
+      closeTime = findDescendingCrossing(curve, pm.time, GATE_CLOSE_HIGH, gaps);
     } else {
       closeTime = pm.time;
     }
-    if (!closeTime) closeTime = pm.time;
+    if (!closeTime) continue; // descente absente (trou ou bord) : cycle incomplet
 
     if (closeTime.getTime() > openTime.getTime()) {
       windows.push({
@@ -781,14 +954,8 @@ function calculateWindowsFromCurve(
  * par la courbe SHOM (calculateWindowsFromCurve).
  */
 export function calculateWindows(events: TideEvent[]): TideWindow[] {
-  if (events.length < 2) return [];
-  const curve: HourlyTideData[] = [];
-  const start = events[0].time.getTime();
-  const end = events[events.length - 1].time.getTime();
-  for (let t = start; t <= end; t += 5 * 60 * 1000) {
-    const time = new Date(t);
-    curve.push({ time, height: getInterpolatedHeight(events, time) });
-  }
+  const curve = buildCurveFromEvents(events);
+  if (curve.length < 2) return [];
   return calculateWindowsFromCurve(curve, events);
 }
 
@@ -849,13 +1016,10 @@ export async function getTideDataForDate(
   // 5. Coefficient du jour : officiel SHOM si disponible
   const pmEvents = dayEvents.filter((e) => e.type === 'PM');
   const bmEvents = dayEvents.filter((e) => e.type === 'BM');
-  let coefficient = pmEvents.find((e) => e.coefficient !== undefined)?.coefficient;
-  if (coefficient === undefined) {
-    coefficient =
-      pmEvents.length > 0 && bmEvents.length > 0
-        ? Math.round(calculateCoefficient(pmEvents[0].height, bmEvents[0].height))
-        : COEF_THRESHOLD;
-  }
+  const official = pmEvents.find((e) => e.coefficient !== undefined)?.coefficient;
+  const coefficient = official ?? (pmEvents.length > 0 && bmEvents.length > 0
+    ? Math.round(calculateCoefficient(pmEvents[0].height, bmEvents[0].height))
+    : null);
 
   // 6. Pression prévue à l'instant affiché, provenance et couverture météo.
   const now = new Date();
@@ -876,7 +1040,7 @@ export async function getTideDataForDate(
 
   // 7. État courant
   const currentHeight =
-    getCurveHeight(curve, now) ?? getInterpolatedHeight(events, now);
+    getCurveHeight(curve, now, events) ?? getInterpolatedHeight(events, now);
   const nowMs = now.getTime();
   const isOpen = allWindows.some(
     (w) => nowMs >= w.openTime.getTime() && nowMs <= w.closeTime.getTime()
@@ -885,6 +1049,18 @@ export async function getTideDataForDate(
   let nextEvent: { type: 'open' | 'close'; time: Date } | null = null;
   const nextWindow =
     allWindows.find((w) => w.openTime.getTime() > nowMs) ?? null;
+
+  // Une ouverture peut déborder sur le jour voisin, même si sa PM est connue.
+  const margin = 6 * 60 * 60 * 1000;
+  const gaps = getUncoveredEventGaps(events);
+  const first = events[0]?.time.getTime() ?? Infinity;
+  const last = events.at(-1)?.time.getTime() ?? -Infinity;
+  const incomplete = (start: number, end: number) =>
+    source !== 'mock' && (start < first || end > last || spansUncoveredGap(gaps, start, end));
+  const dayIncomplete = incomplete(dayStart.getTime() - margin, dayEnd.getTime() + margin);
+  const stateUncertain = !isOpen && incomplete(nowMs - margin, nowMs + margin);
+  const nextWindowUncertain = incomplete(nowMs, nextWindow?.openTime.getTime() ?? last);
+
   for (const w of allWindows) {
     if (w.openTime.getTime() > nowMs) {
       if (!nextEvent || w.openTime.getTime() < nextEvent.time.getTime()) {
@@ -902,7 +1078,10 @@ export async function getTideDataForDate(
     events: dayEvents,
     reversals: dayReversals,
     windows: dayWindows,
-    coefficient: Math.round(coefficient),
+    coefficient,
+    dayIncomplete,
+    stateUncertain,
+    nextWindowUncertain,
     currentHeight,
     isOpen,
     nextEvent,

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, type CSSProperties } from 'react';
 import { motion } from 'framer-motion';
 import {
   Waves,
@@ -32,6 +32,7 @@ import PressureNotice from '@/components/PressureNotice';
 import {
   getTideDataForDate,
   getPressureCorrection,
+  getCurveHeight,
   getInterpolatedHeight,
   GATE_OPEN_HEIGHT,
 } from '@/lib/tideEngine';
@@ -131,16 +132,20 @@ function CountdownTimer({ targetTime, label }: { targetTime: Date; label: string
 }
 
 function StatusCard({ tideData, onRefresh, isLoading }: StatusCardProps) {
-  const isOpen = tideData.isOpen;
-  const nextWindow = !isOpen ? tideData.nextWindow : null;
-  const badgeText = isOpen ? 'PORTE OUVERTE' : 'PORTE FERMÉE';
-  const badgeColor = isOpen
-    ? 'text-status-open bg-[rgba(46,204,113,0.12)] border-[rgba(46,204,113,0.25)]'
-    : 'text-status-closed bg-[rgba(231,76,60,0.12)] border-[rgba(231,76,60,0.25)]';
-  const dotColor = isOpen ? 'bg-status-open' : 'bg-status-closed';
+  const { isOpen, stateUncertain, nextWindowUncertain } = tideData;
+  const nextWindow = !isOpen || nextWindowUncertain ? tideData.nextWindow : null;
+  const badgeText = stateUncertain ? 'ÉTAT INCONNU' : isOpen ? 'PORTE OUVERTE' : 'PORTE FERMÉE';
+  const badgeColor = stateUncertain
+    ? 'text-status-warning bg-status-warning/10 border-status-warning/25'
+    : isOpen
+      ? 'text-status-open bg-[rgba(46,204,113,0.12)] border-[rgba(46,204,113,0.25)]'
+      : 'text-status-closed bg-[rgba(231,76,60,0.12)] border-[rgba(231,76,60,0.25)]';
+  const dotColor = stateUncertain ? 'bg-status-warning' : isOpen ? 'bg-status-open' : 'bg-status-closed';
 
   let subStatus = '';
-  if (isOpen) {
+  if (stateUncertain) {
+    subStatus = 'Données incomplètes : appelez la capitainerie';
+  } else if (isOpen) {
     const closeWindow = tideData.windows.find(
       (w) =>
         Date.now() >= w.openTime.getTime() &&
@@ -151,7 +156,7 @@ function StatusCard({ tideData, onRefresh, isLoading }: StatusCardProps) {
       : 'Ouverte';
   } else {
     subStatus = nextWindow
-      ? `Fermée — prochaine ouverture ${fmtOpeningDate(nextWindow.openTime)}`
+      ? `Fermée — prochaine ouverture${nextWindowUncertain ? ' connue' : ''} ${fmtOpeningDate(nextWindow.openTime)}`
       : 'Fermée';
   }
 
@@ -209,17 +214,20 @@ function StatusCard({ tideData, onRefresh, isLoading }: StatusCardProps) {
               targetTime={tideData.nextEvent.time}
               label={
                 tideData.nextEvent.type === 'open'
-                  ? 'Prochaine ouverture dans'
+                  ? nextWindowUncertain ? 'Ouverture connue dans' : 'Prochaine ouverture dans'
                   : 'Fermeture dans'
               }
             />
           )}
         </div>
 
+        {nextWindowUncertain && !nextWindow && (
+          <p className="text-sm text-status-warning">Données incomplètes pour la prochaine ouverture</p>
+        )}
         {nextWindow && (
           <div className="md:min-w-[230px] rounded-xl border border-[rgba(46,204,113,0.18)] bg-[rgba(46,204,113,0.05)] px-4 py-3">
             <p className="font-mono-label text-status-open/80 mb-2">
-              Prochaine plage d&apos;ouverture
+              {nextWindowUncertain ? 'Prochaine ouverture connue' : 'Prochaine plage d’ouverture'}
             </p>
             <p className="mb-1 capitalize text-sm text-text-secondary">
               {format(nextWindow.openTime, 'EEEE d MMMM', { locale: fr })}
@@ -232,6 +240,11 @@ function StatusCard({ tideData, onRefresh, isLoading }: StatusCardProps) {
             <p className="mt-1 text-xs text-text-muted">
               Ouverture → fermeture
             </p>
+            {nextWindowUncertain && (
+              <p className="mt-2 max-w-xs text-sm text-status-warning">
+                Une ouverture plus proche est possible : données incomplètes
+              </p>
+            )}
           </div>
         )}
       </div>
@@ -256,7 +269,7 @@ function StatusCard({ tideData, onRefresh, isLoading }: StatusCardProps) {
 interface ChartDataPoint {
   time: string;
   timeObj: Date;
-  height: number;
+  height: number | null;
   hourIndex: number;
 }
 
@@ -266,40 +279,22 @@ function generateChartData(
 ): ChartDataPoint[] {
   if (events.length < 2 && curve.length < 2) return [];
 
-  // Interpolation linéaire sur la courbe SHOM (pas de 5 min) quand
-  // disponible, sinon repli sur l'interpolation sinusoïdale entre PM/BM.
-  const heightAt = (date: Date): number => {
-    const t = date.getTime();
-    if (
-      curve.length >= 2 &&
-      t >= curve[0].time.getTime() &&
-      t <= curve[curve.length - 1].time.getTime()
-    ) {
-      let lo = 0;
-      let hi = curve.length - 1;
-      while (hi - lo > 1) {
-        const mid = (lo + hi) >> 1;
-        if (curve[mid].time.getTime() <= t) lo = mid;
-        else hi = mid;
-      }
-      const a = curve[lo];
-      const b = curve[hi];
-      const span = b.time.getTime() - a.time.getTime();
-      if (span <= 0) return a.height;
-      return a.height + ((b.height - a.height) * (t - a.time.getTime())) / span;
-    }
-    return getInterpolatedHeight(events, date);
-  };
+  // Interpolation linéaire sur la courbe (pas de 5 min) quand disponible,
+  // sinon repli sur l'interpolation sinusoïdale entre PM/BM, sans inventer
+  // de hauteur sur un cycle incomplet.
+  const heightAt = (date: Date): number | null =>
+    getCurveHeight(curve, date, events) ?? getInterpolatedHeight(events, date);
 
   const data: ChartDataPoint[] = [];
   for (let h = 0; h <= 23; h++) {
     for (let m = 0; m < 60; m += 10) {
       const date = new Date();
       date.setHours(h, m, 0, 0);
+      const rawHeight = heightAt(date);
       data.push({
         time: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
         timeObj: new Date(date),
-        height: Math.round(heightAt(date) * 100) / 100,
+        height: rawHeight === null ? null : Math.round(rawHeight * 100) / 100,
         hourIndex: h,
       });
     }
@@ -319,21 +314,25 @@ function snapTimeStr(date: Date): string {
 interface TideChartProps {
   events: TideEvent[];
   windows: TideWindow[];
-  coefficient: number;
-  currentHeight: number;
+  coefficient: number | null;
+  stateUncertain: boolean;
+  currentHeight: number | null;
   curve: HourlyTideData[];
 }
 
 function CustomTooltip({
+  stateUncertain,
   active,
   payload,
 }: {
+  stateUncertain: boolean;
   active?: boolean;
   payload?: Array<{ payload: ChartDataPoint }>;
 }) {
   if (!active || !payload || !payload.length) return null;
 
   const data = payload[0].payload;
+  if (data.height === null) return null;
   const isGateOpen = data.height >= GATE_OPEN_HEIGHT;
 
   return (
@@ -345,19 +344,21 @@ function CustomTooltip({
       <div className="flex items-center gap-1.5">
         <span
           className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
-            isGateOpen
+            stateUncertain && !isGateOpen
+              ? 'bg-status-warning/15 text-status-warning'
+              : isGateOpen
               ? 'bg-[rgba(46,204,113,0.15)] text-status-open'
               : 'bg-[rgba(231,76,60,0.15)] text-status-closed'
           }`}
         >
-          {isGateOpen ? 'Porte ouverte' : 'Porte fermée'}
+          {stateUncertain && !isGateOpen ? 'État inconnu' : isGateOpen ? 'Porte ouverte' : 'Porte fermée'}
         </span>
       </div>
     </div>
   );
 }
 
-function TideChart({ events, windows, coefficient, curve }: TideChartProps) {
+function TideChart({ events, windows, coefficient, curve, stateUncertain }: TideChartProps) {
   const chartData = useMemo(() => generateChartData(events, curve), [events, curve]);
 
   const pmEvents = events.filter((e) => e.type === 'PM');
@@ -372,8 +373,8 @@ function TideChart({ events, windows, coefficient, curve }: TideChartProps) {
       d.timeObj.getMinutes() >= now.getMinutes() - 5
   );
 
-  const showCloseLow = coefficient < 70 && pmEvents.some((pm) => pm.height > 7.6);
-  const showCloseHigh = coefficient >= 70 && pmEvents.some((pm) => pm.height > 8.0);
+  const showCloseLow = coefficient !== null && coefficient < 70 && pmEvents.some((pm) => pm.height > 7.6);
+  const showCloseHigh = coefficient !== null && coefficient >= 70 && pmEvents.some((pm) => pm.height > 8.0);
 
   return (
     <motion.div
@@ -461,7 +462,7 @@ function TideChart({ events, windows, coefficient, curve }: TideChartProps) {
               tickFormatter={(v: number) => `${v}m`}
             />
 
-            <Tooltip content={<CustomTooltip />} />
+            <Tooltip content={<CustomTooltip stateUncertain={stateUncertain} />} />
 
             {/* Zone d'ouverture */}
             {windows.map((w, i) => {
@@ -631,17 +632,17 @@ function MetricsRow({
     if (pms.length > 0 && bms.length > 0) {
       return pms[0].height - bms[0].height;
     }
-    return 0;
+    return null;
   }, [events]);
 
   // Type de marée — un coefficient par marée haute (ex : "49 / 52")
-  const isViveEau = coefficient > 70;
+  const isViveEau = coefficient !== null && coefficient > 70;
   const coefColor = isViveEau ? 'text-sun-gold' : 'text-accent-teal';
-  const coefLabel = isViveEau ? 'Vive-eau' : 'Morte-eau';
+  const coefLabel = coefficient === null ? '' : isViveEau ? 'Vive-eau' : 'Morte-eau';
   const dayCoefs = events
     .filter((e) => e.type === 'PM' && e.coefficient !== undefined)
     .map((e) => e.coefficient);
-  const coefValue = dayCoefs.length > 0 ? dayCoefs.join(' / ') : `${coefficient}`;
+  const coefValue = dayCoefs.length > 0 ? dayCoefs.join(' / ') : String(coefficient ?? '—');
 
   // Label du prochain événement
   const getNextLabel = (): { text: string; color: string } => {
@@ -663,7 +664,7 @@ function MetricsRow({
     },
     {
       label: 'MARNAGE',
-      value: `${marnage.toFixed(1)}m`,
+      value: marnage === null ? '—' : `${marnage.toFixed(1)}m`,
       sub: "Hauteur d'eau max \u2212 min",
       color: 'text-accent-teal',
       icon: <ArrowUpDown className="w-5 h-5 text-text-muted" />,
@@ -838,30 +839,62 @@ function Timeline({ events, reversals, windows }: TimelineProps) {
     return Math.min(100, Math.max(0, raw));
   };
 
-  // Répartit les étiquettes sur 3 étages pour éviter les chevauchements
-  // quand plusieurs événements tombent à quelques minutes d'écart
-  const positionedItems = (() => {
-    const lastLabelPos: number[] = [];
-    const MIN_GAP = 9; // % de largeur sous lequel deux étiquettes se chevauchent
-    return items
+  const TIER_STEP_PX = 22;
+  const LABEL_HEIGHT_PX = 18;
+  const LABEL_BASE_BOTTOM_PX = 18;
+
+  // Répartit les étiquettes sur le nombre d'étages nécessaire pour éviter tout
+  // chevauchement dès 640 px (largeur minimale où les étiquettes sont visibles).
+  // Avec `left: pos%` et `translateX(-pos%)`, l'écart entre deux étiquettes
+  // triées par heure croît avec la largeur de la frise : sans chevauchement
+  // sur la frise la plus étroite, aucun chevauchement non plus sur écran large.
+  const { positionedItems, tierCount } = (() => {
+    // À 640 px de viewport : main px-6 (48) + carte p-6 (48) + bordure (2) = 98 px,
+    // soit 542 px sans ascenseur vertical (~525 px avec ascenseur classique).
+    const MIN_TIMELINE_WIDTH_PX = 520;
+    const CHAR_WIDTH_PX = 6.2; // JetBrains Mono / monospace à 10 px (~6 px/caractère + marge)
+    const LABEL_EXTRA_PX = 16; // px-1.5 (12 px) + 4 px de sécurité
+    const MIN_LABEL_GAP_PX = 6; // écart minimal entre deux étiquettes d'un même étage
+
+    const lastRightByTier: number[] = [];
+    const positioned = items
       .filter(
         (item) =>
           item.time.getTime() >= dayStartMs && item.time.getTime() < dayEndMs
       )
       .map((item) => {
         const pos = getPosition(item.time);
+        const fraction = pos / 100;
+        const labelWidth = item.label.length * CHAR_WIDTH_PX + LABEL_EXTRA_PX;
+        const left = fraction * (MIN_TIMELINE_WIDTH_PX - labelWidth);
+        const right = left + labelWidth;
+
         let tier = 0;
         while (
-          tier < 2 &&
-          lastLabelPos[tier] !== undefined &&
-          pos - lastLabelPos[tier] < MIN_GAP
+          lastRightByTier[tier] !== undefined &&
+          left < lastRightByTier[tier] + MIN_LABEL_GAP_PX
         ) {
           tier++;
         }
-        lastLabelPos[tier] = pos;
+        lastRightByTier[tier] = right;
         return { ...item, pos, tier };
       });
+
+    return { positionedItems: positioned, tierCount: lastRightByTier.length };
   })();
+
+  // Marge haute au-dessus de la barre (h-2 = 8 px) à partir de 640 px :
+  // sommet de l'étage le plus haut + 16 px d'air sous le titre. Sous 640 px, `mt-6` ne change pas.
+  const BAR_HEIGHT_PX = 8;
+  const TITLE_CLEARANCE_PX = 16;
+  const desktopTopMarginPx =
+    tierCount > 0
+      ? LABEL_BASE_BOTTOM_PX +
+        (tierCount - 1) * TIER_STEP_PX +
+        LABEL_HEIGHT_PX -
+        BAR_HEIGHT_PX +
+        TITLE_CLEARANCE_PX
+      : 24;
 
   const nowPosition = getPosition(now);
 
@@ -878,7 +911,10 @@ function Timeline({ events, reversals, windows }: TimelineProps) {
       </h3>
 
       {/* Timeline bar */}
-      <div className="relative mb-14 mt-20">
+      <div
+        className="relative mb-14 mt-6 sm:mt-[var(--timeline-mt)]"
+        style={{ '--timeline-mt': `${desktopTopMarginPx}px` } as CSSProperties}
+      >
         {/* Barre de fond */}
         <div className="h-2 bg-bg-surface rounded-full w-full relative">
           {/* Plages d'ouverture */}
@@ -916,24 +952,25 @@ function Timeline({ events, reversals, windows }: TimelineProps) {
           >
             {/* Trait de rappel vers l'étiquette */}
             <div
-              className="absolute -translate-x-1/2 w-px"
+              className="hidden sm:block absolute -translate-x-1/2 w-px"
               style={{
                 left: `${item.pos}%`,
                 bottom: '12px',
-                height: `${6 + item.tier * 22}px`,
+                height: `${6 + item.tier * TIER_STEP_PX}px`,
                 backgroundColor: `${item.color}50`,
               }}
             />
             {/* Étiquette */}
             <div
-              className="absolute -translate-x-1/2 whitespace-nowrap"
+              className="hidden sm:block absolute z-10 whitespace-nowrap"
               style={{
                 left: `${item.pos}%`,
-                bottom: `${18 + item.tier * 22}px`,
+                bottom: `${LABEL_BASE_BOTTOM_PX + item.tier * TIER_STEP_PX}px`,
+                transform: `translateX(-${item.pos}%)`,
               }}
             >
               <span
-                className="font-mono text-[10px] px-1.5 py-0.5 rounded"
+                className="block font-mono text-[10px] leading-[14px] px-1.5 py-0.5 rounded"
                 style={{
                   color: item.color,
                   backgroundColor: `${item.color}15`,
@@ -963,7 +1000,10 @@ function Timeline({ events, reversals, windows }: TimelineProps) {
         >
           <div className="absolute left-1/2 top-1/2 h-7 w-px -translate-x-1/2 -translate-y-1/2 bg-sun-gold/80" />
           <div className="relative w-3 h-3 rounded-full border-2 border-bg-primary bg-sun-gold shadow-[0_0_10px_rgba(255,193,7,0.45)]" />
-          <div className="absolute left-1/2 top-5 -translate-x-1/2 whitespace-nowrap rounded-md border border-sun-gold/30 bg-bg-secondary px-2 py-1 shadow-lg">
+          <div
+            className="absolute left-1/2 top-5 whitespace-nowrap rounded-md border border-sun-gold/30 bg-bg-secondary px-2 py-1 shadow-lg"
+            style={{ transform: `translateX(-${nowPosition}%)` }}
+          >
             <div className="flex items-center gap-1.5 text-sun-gold">
               <Clock className="h-3 w-3" />
               <span className="font-mono text-[10px] font-medium">
@@ -1344,6 +1384,12 @@ export default function Home() {
 
       <div className="mb-6"><PressureNotice data={tideData} /></div>
 
+      {tideData.dayIncomplete && (
+        <p className="mb-6 rounded-xl border border-status-warning/25 bg-status-warning/10 px-4 py-3 text-status-warning">
+          Données de marée incomplètes aujourd'hui
+        </p>
+      )}
+
       {/* Layout grille */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Colonne gauche */}
@@ -1377,6 +1423,7 @@ export default function Home() {
             events={tideData.events}
             windows={tideData.windows}
             coefficient={tideData.coefficient}
+            stateUncertain={tideData.stateUncertain}
             currentHeight={tideData.currentHeight}
             curve={tideData.curve}
           />
