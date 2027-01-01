@@ -1,15 +1,41 @@
 <!doctype html>
 <html lang="fr">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Perros-Guirec — Prévisions horaires du seuil basculant</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500&family=JetBrains+Mono:wght@400;500&family=Outfit:wght@600;700&display=swap" rel="stylesheet">
-  </head>
-  <body>
-    <div id="root"></div>
-    <script type="module" src="/src/main.tsx"></script>
-  </body>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Site en construction · Porte de Perros-Guirec</title>
+<link rel="icon" href="data:,">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    min-height: 100vh; min-height: 100dvh;
+    display: flex; align-items: center; justify-content: center;
+    padding: 24px;
+    background: #0b1b2b; color: #f4f8fb;
+    font: 1.125rem/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    text-align: center;
+  }
+  main { width: 100%; max-width: 30rem; }
+  .lieu { color: #4ecdc4; font-size: 1rem; margin-bottom: 12px; }
+  h1 { font-size: 2rem; line-height: 1.2; margin-bottom: 20px; }
+  p + p { margin-top: 8px; }
+  .consigne { font-weight: 700; }
+  a {
+    display: block; margin-top: 32px; padding: 16px;
+    border-radius: 12px; background: #4ecdc4; color: #06121d;
+    font-weight: 700; text-decoration: none;
+  }
+  a span { display: block; font-size: 1.5rem; }
+  a:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+</style>
+</head>
+<body>
+<main>
+  <p class="lieu">Porte du port de Perros-Guirec</p>
+  <h1>Site en construction</h1>
+  <p>Nous améliorons la précision des horaires de la porte.</p>
+  <p class="consigne">En attendant, appelez la capitainerie avant de sortir.</p>
+  <a href="tel:+33296498050">Appeler la capitainerie <span>02&nbsp;96&nbsp;49&nbsp;80&nbsp;50</span></a>
+</main>
+</body>
 </html>
